@@ -1,0 +1,226 @@
+name: Build and Verify RegionSpoof.kext
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode_path:
+        description: '可选：指定 Xcode 路径（留空则使用 xcode-27 默认版本，如 /Applications/Xcode_27.3.app）'
+        required: false
+        default: ''
+  push:
+    branches:
+      - ci/self-build
+    paths:
+      - 'src/**'
+      - 'install.sh'
+      - 'region-kext-load.sh'
+      - 'com.local.regionkext.plist'
+      - '.github/workflows/build-regionspoof-kext.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-kext:
+    runs-on: xcode-27
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode and inspect toolchain
+        env:
+          XCODE_PATH: ${{ inputs.xcode_path }}
+        run: |
+          set -euo pipefail
+          echo "=== Available Xcode installations ==="
+          ls -d /Applications/Xcode*.app || true
+
+          if [ -n "$XCODE_PATH" ]; then
+            if [ ! -d "$XCODE_PATH" ]; then
+              echo "::error::Specified Xcode path not found: $XCODE_PATH"
+              exit 1
+            fi
+            sudo xcode-select -s "$XCODE_PATH/Contents/Developer"
+          fi
+
+          echo "=== Active Environment ==="
+          sw_vers
+          uname -a
+          xcode-select -p
+          xcodebuild -version
+          SDK="$(xcrun --show-sdk-path)"
+          SDK_VER="$(xcrun --show-sdk-version)"
+          echo "SDK Path: $SDK"
+          echo "SDK Version: $SDK_VER"
+
+          echo "MACOS_VER=$(sw_vers -productVersion)" >> "$GITHUB_ENV"
+          echo "MACOS_BUILD=$(sw_vers -buildVersion)" >> "$GITHUB_ENV"
+          echo "SDK_VER=$SDK_VER" >> "$GITHUB_ENV"
+
+      - name: Remove upstream prebuilt kext & lint scripts/plists
+        run: |
+          set -euo pipefail
+          if [ -f RegionSpoof.kext/Contents/MacOS/RegionSpoof ]; then
+            UPSTREAM_SHA="$(shasum -a 256 RegionSpoof.kext/Contents/MacOS/RegionSpoof | awk '{print $1}')"
+            echo "Upstream prebuilt binary SHA-256 (will be deleted): $UPSTREAM_SHA"
+            echo "UPSTREAM_SHA=$UPSTREAM_SHA" >> "$GITHUB_ENV"
+          else
+            echo "UPSTREAM_SHA=none" >> "$GITHUB_ENV"
+          fi
+
+          # 彻底删除上游预编译产物，确保 100% 由源码编译
+          rm -rf RegionSpoof.kext
+
+          # 校验 plist 与安装脚本语法
+          plutil -lint src/Info.plist
+          plutil -lint com.local.regionkext.plist
+          bash -n install.sh
+          bash -n region-kext-load.sh
+
+      - name: Compile and ad-hoc sign RegionSpoof.kext
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --show-sdk-path)"
+          KH="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
+          BUILD_DIR="${RUNNER_TEMP}/regionspoof-build"
+          mkdir -p "$BUILD_DIR"
+
+          # 1) 编译 kext C++ 主体
+          xcrun clang++ -arch arm64e -isysroot "$SDK" -I"$KH" \
+            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
+            -fno-builtin -fno-common -fapple-kext -mkernel \
+            -std=c++17 -fno-rtti -fno-exceptions -fno-stack-protector -O2 \
+            -c src/RegionSpoof.cpp -o "$BUILD_DIR/RegionSpoof.o"
+
+          # 2) 编译 kmod 入口（提供 _kmod_info 符号）
+          xcrun clang -arch arm64e -isysroot "$SDK" -I"$KH" \
+            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
+            -fno-builtin -fno-common -fapple-kext -mkernel -O2 \
+            -c src/kmod_info.c -o "$BUILD_DIR/kmod_info.o"
+
+          # 3) 链接为内核扩展二进制
+          xcrun clang++ -arch arm64e -isysroot "$SDK" -nostdlib -fapple-kext \
+            -Xlinker -kext -lkmod -lkmodc++ -lcc_kext \
+            -o "$BUILD_DIR/RegionSpoof" \
+            "$BUILD_DIR/RegionSpoof.o" "$BUILD_DIR/kmod_info.o"
+
+          # 4) 组装 bundle 与 ad-hoc 签名
+          # 注：CI 打包阶段不做 chown 0:0，安装到 /Library/Extensions/ 时由 sudo ./install.sh 负责属主归 root:wheel
+          mkdir -p RegionSpoof.kext/Contents/MacOS
+          cp src/Info.plist RegionSpoof.kext/Contents/Info.plist
+          cp "$BUILD_DIR/RegionSpoof" RegionSpoof.kext/Contents/MacOS/RegionSpoof
+          chmod 644 RegionSpoof.kext/Contents/Info.plist
+          chmod 755 RegionSpoof.kext/Contents/MacOS/RegionSpoof
+
+          codesign --force --sign - --verbose=2 RegionSpoof.kext
+
+      - name: Verify built kext (arch, Mach-O, symbol, signature)
+        run: |
+          set -euo pipefail
+          BIN="RegionSpoof.kext/Contents/MacOS/RegionSpoof"
+
+          echo "=== 1. Architecture check ==="
+          ARCHS="$(lipo -archs "$BIN")"
+          echo "lipo -archs: $ARCHS"
+          file "$BIN"
+          if [ "$ARCHS" != "arm64e" ]; then
+            echo "::error::Expected arm64e binary, got: $ARCHS"
+            exit 1
+          fi
+
+          echo "=== 2. Mach-O header check ==="
+          HEADER="$(otool -hv "$BIN")"
+          echo "$HEADER"
+          echo "$HEADER" | grep -q "KEXT_BUNDLE" || {
+            echo "::error::Binary is not a Mach-O KEXT_BUNDLE"
+            exit 1
+          }
+
+          echo "=== 3. Exported _kmod_info symbol check ==="
+          nm -gU "$BIN" | tee /dev/stderr | grep -qE '[[:space:]]_kmod_info$' || {
+            echo "::error::Missing exported _kmod_info symbol"
+            exit 1
+          }
+
+          echo "=== 4. Info.plist & Codesign verification ==="
+          plutil -lint RegionSpoof.kext/Contents/Info.plist
+          codesign --verify --deep --strict --verbose=2 RegionSpoof.kext
+          codesign -dvv RegionSpoof.kext 2>&1
+
+          echo "=== 5. KPI dependency inspection (informational) ==="
+          if command -v kextlibs >/dev/null 2>&1; then
+            kextlibs -xml RegionSpoof.kext || true
+          fi
+
+      - name: Package self-built bundle and generate SHA-256 manifest
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          PKG_NAME="enableMacosAI-selfbuilt-${SHORT_SHA}"
+          STAGE_DIR="dist/${PKG_NAME}"
+          mkdir -p "$STAGE_DIR"
+
+          # 组装完整安装目录（用刚自编的 RegionSpoof.kext 替换上游版本）
+          cp -R RegionSpoof.kext "$STAGE_DIR/"
+          cp install.sh region-kext-load.sh com.local.regionkext.plist "$STAGE_DIR/"
+          chmod 755 "$STAGE_DIR/install.sh" "$STAGE_DIR/region-kext-load.sh"
+          chmod 644 "$STAGE_DIR/com.local.regionkext.plist"
+
+          for optional in LICENSE README.md BUILD.md src perapp-zh; do
+            if [ -e "$optional" ]; then
+              cp -R "$optional" "$STAGE_DIR/"
+            fi
+          done
+
+          # 生成包内关键文件哈希清单
+          (
+            cd "$STAGE_DIR"
+            shasum -a 256 \
+              RegionSpoof.kext/Contents/MacOS/RegionSpoof \
+              RegionSpoof.kext/Contents/Info.plist \
+              install.sh \
+              region-kext-load.sh \
+              com.local.regionkext.plist > SHA256SUMS.txt
+          )
+
+          # 禁用 macOS 扩展属性/._* 污染并打包
+          COPYFILE_DISABLE=1 tar -czf "dist/${PKG_NAME}.tar.gz" -C dist "${PKG_NAME}"
+          (
+            cd dist
+            shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+          )
+
+          KEXT_SHA="$(shasum -a 256 RegionSpoof.kext/Contents/MacOS/RegionSpoof | awk '{print $1}')"
+          TAR_SHA="$(awk '{print $1}' "dist/${PKG_NAME}.tar.gz.sha256")"
+
+          {
+            echo "## RegionSpoof.kext Self-Build Summary"
+            echo ""
+            echo "| Item | Value |"
+            echo "| :--- | :--- |"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Runner macOS | \`${MACOS_VER} (${MACOS_BUILD})\` |"
+            echo "| macOS SDK | \`${SDK_VER}\` |"
+            echo "| Target Arch | \`arm64e (KEXT_BUNDLE, ad-hoc signed)\` |"
+            echo "| Self-built Binary SHA-256 | \`${KEXT_SHA}\` |"
+            echo "| Upstream Prebuilt SHA-256 | \`${UPSTREAM_SHA}\` |"
+            echo "| Archive SHA-256 | \`${TAR_SHA}\` |"
+            echo ""
+            echo "### Package Checksums (\`SHA256SUMS.txt\`)"
+            echo '```text'
+            cat "${STAGE_DIR}/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "ARTIFACT_NAME=${PKG_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          retention-days: 30
