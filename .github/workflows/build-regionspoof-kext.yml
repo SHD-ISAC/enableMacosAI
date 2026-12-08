@@ -133,7 +133,7 @@ jobs:
           echo "=== 2. Mach-O header check ==="
           HEADER="$(otool -hv "$BIN")"
           echo "$HEADER"
-          echo "$HEADER" | grep -q "KEXT_BUNDLE" || {
+          echo "$HEADER" | grep -qE "KEXT_?BUNDLE" || {
             echo "::error::Binary is not a Mach-O KEXT_BUNDLE"
             exit 1
           }
